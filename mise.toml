@@ -10,3 +10,7 @@ run = 'cp main.js manifest.json styles.css "$OBSIDIAN_PLUGIN_DIR/"'
 [tasks.lint]
 description = "Lint with Obsidian's official rules (same config as the community directory scanner)"
 run = "npm run lint"
+
+[tasks.test]
+description = "Unit tests (node:test) for the shortcode matcher"
+run = "npm test"

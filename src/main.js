@@ -6,9 +6,6 @@ import { ViewPlugin, Decoration, WidgetType, EditorView } from "@codemirror/view
 import { RangeSetBuilder, StateEffect } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 
-// :dog: (Lucide) · :vespa: (custom SVG in the icon folder) · :tada: (emoji)
-// underscores allowed for emoji shortcodes like :white_check_mark:
-const RE = /:([a-z0-9][a-z0-9_-]*[a-z0-9]):/g;
 const DEFAULT_SETTINGS = { iconFolder: "icons", autoLink: true, emoji: true, renameSweep: true };
 // Raster icons are embedded as a data URI inside a small SVG, so they go through addIcon like SVGs.
 const RASTER = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", ico: "image/x-icon" };
@@ -18,6 +15,7 @@ const customId = (basename) => basename.toLowerCase().replace(/[^a-z0-9]+/g, "-"
 // module-level shared state (functions below close over these)
 // Obsidian installs only main.js/manifest.json/styles.css, so esbuild inlines this into main.js
 import emoji from "./emoji.json";           // shortcode -> unicode char (from github/gemoji)
+import { shortcodes, TOKEN } from "./shortcode.js";
 const editorViews = new Set();
 let settings = { ...DEFAULT_SETTINGS };     // kept in sync by the plugin instance
 let iconsVersion = 0;                       // bumped on every icon reload so rendered icons refresh
@@ -180,10 +178,10 @@ class TokenWidget extends WidgetType {
   toDOM() { return buildTokenEl(this.app, this.r, this.token, false); }
 }
 
-// True if pos sits inside a code block or inline code (Obsidian LP node names contain "code").
+// True if pos sits inside code, frontmatter or a URL (by Obsidian LP node names).
 function inCodeContext(state, pos) {
   for (let node = syntaxTree(state).resolveInner(pos, 1); node; node = node.parent) {
-    if (/code/i.test(node.type.name)) return true;
+    if (/code|frontmatter|url/i.test(node.type.name)) return true;
   }
   return false;
 }
@@ -204,7 +202,7 @@ function livePreviewExt(app) {
       build(view) {
         const b = new RangeSetBuilder();
         for (const { from, to } of view.visibleRanges) {
-          for (const m of view.state.doc.sliceString(from, to).matchAll(RE)) {
+          for (const m of shortcodes(view.state.doc.sliceString(from, to))) {
             const start = from + m.index;
             const end = start + m[0].length;
             const r = resolve(m[1]);
@@ -229,7 +227,6 @@ function livePreviewExt(app) {
 }
 
 const SOURCE_RANK = { custom: 0, icon: 1, emoji: 2 };
-const TOKEN = /^[a-z0-9][a-z0-9_-]*[a-z0-9]$/;
 
 // Every typeable shortcode, resolved exactly as it will render (Lucide ids lose their "lucide-"
 // prefix; an emoji shadowed by an icon of the same name resolves to the icon).
@@ -385,7 +382,7 @@ export default class ShortcodeIconsPlugin extends Plugin {
     const uses = new Map();
     for (const md of this.app.vault.getMarkdownFiles()) {
       const found = new Set();
-      for (const m of (await this.app.vault.cachedRead(md)).matchAll(RE)) if (this.registeredIcons.has(m[1])) found.add(m[1]);
+      for (const m of shortcodes(await this.app.vault.cachedRead(md))) if (this.registeredIcons.has(m[1])) found.add(m[1]);
       for (const id of found) uses.set(id, [...(uses.get(id) ?? []), md.basename]);
     }
     return uses;
@@ -405,13 +402,12 @@ export default class ShortcodeIconsPlugin extends Plugin {
     for (const node of nodes) {
       if (node.parentElement?.closest("code, pre")) continue;
       const text = node.textContent;
-      RE.lastIndex = 0;
-      if (!RE.test(text)) continue;
+      const matches = [...shortcodes(text)];
+      if (!matches.length) continue;
       const frag = createFragment();
       const insideLink = !!node.parentElement?.closest("a"); // e.g. [[Note|:icon:]] display text
       let last = 0;
-      RE.lastIndex = 0;
-      for (const m of text.matchAll(RE)) {
+      for (const m of matches) {
         const r = resolve(m[1]);
         if (!r) continue;
         frag.append(text.slice(last, m.index));
