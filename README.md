@@ -59,7 +59,7 @@ Download `main.js`, `manifest.json`, and `styles.css` from the latest release in
 
 ## Development
 
-Source lives in `src/`; `npm run build` (esbuild) bundles it — including `src/emoji.json` — into `main.js`, which is gitignored and attached to each release. `npm run lint` checks it with Obsidian's official [eslint-plugin-obsidianmd](https://github.com/obsidianmd/eslint-plugin), using the same configuration as the community directory's automated review.
+Source lives in `src/`; `npm run build` (esbuild) bundles it — including `src/emoji.json` — into `main.js`, which is gitignored and attached to each release. `npm run lint` checks it with Obsidian's official [eslint-plugin-obsidianmd](https://github.com/obsidianmd/eslint-plugin), using the same configuration as the community directory's automated review. `npm test` runs the shortcode-matcher tests.
 
 ## Credits
 

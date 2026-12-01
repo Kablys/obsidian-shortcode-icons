@@ -3,7 +3,8 @@
   "private": true,
   "scripts": {
     "build": "esbuild src/main.js --bundle --format=cjs --platform=browser --target=es2021 --external:obsidian --external:@codemirror/* --outfile=main.js",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "node --test test/"
   },
   "devDependencies": {
     "@codemirror/language": "^6.13.1",
