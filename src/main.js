@@ -9,7 +9,9 @@ import { syntaxTree } from "@codemirror/language";
 const DEFAULT_SETTINGS = { iconFolder: "icons", autoLink: true, emoji: true, renameSweep: true };
 // Raster icons are embedded as a data URI inside a small SVG, so they go through addIcon like SVGs.
 const RASTER = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", ico: "image/x-icon" };
+const normalizeFolder = (v) => (v || "").trim().replace(/^\/+|\/+$/g, "") || "icons";
 const isIconPath = (p) => typeof p === "string" && p.startsWith(settings.iconFolder + "/") && /\.(svg|png|jpe?g|ico)$/i.test(p);
+const WORD = /[\p{L}\p{N}_]/u;
 const customId = (basename) => basename.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 
 // module-level shared state (functions below close over these)
@@ -86,14 +88,29 @@ function inlineStyles(svg) {
   }
 }
 
-// Fallback sanitizer used only when window.DOMPurify is unavailable. Icons come from the user's own
-// folder (trusted), but never inject <script>, event handlers, or javascript: URLs regardless.
-function basicSanitize(s) {
-  return s
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
-    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(href|xlink:href)\s*=\s*("javascript:[^"]*"|'javascript:[^']*'|javascript:[^\s>]+)/gi, "");
+// DOM-based fallback sanitizer used only when window.DOMPurify is unavailable.
+function basicSanitize(svg) {
+  for (const el of [...svg.querySelectorAll("script, foreignObject, animate, set, animateTransform, animateMotion")]) el.remove();
+  for (const el of [svg, ...svg.querySelectorAll("*")]) {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on")) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === "href" || name === "xlink:href") {
+        let cleaned = "";
+        for (let i = 0; i < attr.value.length; i++) {
+          const code = attr.value.charCodeAt(i);
+          if (code > 0x20 && code !== 0x7f) cleaned += attr.value[i].toLowerCase();
+        }
+        if (cleaned.startsWith("javascript:") || cleaned.startsWith("vbscript:") || cleaned.startsWith("data:")) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+  }
+  return svg.outerHTML;
 }
 
 // Normalize any SVG so it scales (keep viewBox, drop fixed size), adapt dark logos to the theme,
@@ -111,10 +128,9 @@ function prepareSvg(text) {
   svg.removeAttribute("width");
   svg.removeAttribute("height");
   themeAdapt(svg);
-  const out = svg.outerHTML;
   return window.DOMPurify
-    ? window.DOMPurify.sanitize(out, { USE_PROFILES: { svg: true, svgFilters: true } })
-    : basicSanitize(out);
+    ? window.DOMPurify.sanitize(svg.outerHTML, { USE_PROFILES: { svg: true, svgFilters: true } })
+    : basicSanitize(svg);
 }
 
 // A token maps to an icon (custom or Lucide), an emoji character, or nothing.
@@ -186,6 +202,24 @@ function inCodeContext(state, pos) {
   return false;
 }
 
+// True if doc offset pos sits inside a [[...]] wikilink on the same line.
+function inWikilink(doc, pos) {
+  const line = doc.lineAt(pos);
+  const rel = pos - line.from;
+  const open = line.text.lastIndexOf("[[", rel);
+  if (open < 0) return false;
+  const closeBefore = line.text.indexOf("]]", open + 2);
+  return closeBefore < 0 || closeBefore >= rel;
+}
+
+function urlRanges(text) {
+  return [...text.matchAll(/https?:\/\/[^\s<>)\]]+/gi)].map((m) => [m.index, m.index + m[0].length]);
+}
+
+function inRanges(pos, ranges) {
+  return ranges.some(([a, b]) => pos >= a && pos < b);
+}
+
 // Live Preview: replace tokens with icons/emoji, except in code, in wikilink display text, or where
 // the selection touches them. refreshEffect rebuilds after the icon folder or settings change.
 function livePreviewExt(app) {
@@ -201,16 +235,18 @@ function livePreviewExt(app) {
       destroy() { editorViews.delete(this.view); }
       build(view) {
         const b = new RangeSetBuilder();
+        const doc = view.state.doc;
         for (const { from, to } of view.visibleRanges) {
-          for (const m of shortcodes(view.state.doc.sliceString(from, to))) {
+          for (const m of shortcodes(doc.sliceString(from, to))) {
             const start = from + m.index;
             const end = start + m[0].length;
+            // Re-check word boundaries against the full document when sliced at visibleRanges edges.
+            if (start > 0 && WORD.test(doc.sliceString(start - 1, start))) continue;
+            if (end < doc.length && WORD.test(doc.sliceString(end, end + 1))) continue;
             const r = resolve(m[1]);
             if (!r) continue;
-            // skip wikilink display text ([[Note|:icon:]] / [[:icon:]]) — Obsidian renders those,
-            // overlapping our decoration would conflict. Use bare :icon: (it auto-links) instead.
-            const before = start > 0 ? view.state.doc.sliceString(start - 1, start) : "";
-            if (before === "|" || before === "[") continue;
+            // Skip wikilink targets/display text ([[Note|See :icon:]]) — Obsidian renders those.
+            if (inWikilink(doc, start)) continue;
             if (inCodeContext(view.state, start + 1)) continue;
             if (view.state.selection.ranges.some((s) => s.from <= end && s.to >= start)) continue;
             b.add(start, end, Decoration.replace({ widget: new TokenWidget(r, app, m[1]) }));
@@ -304,6 +340,7 @@ export default class ShortcodeIconsPlugin extends Plugin {
 
   async loadSettings() {
     settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    settings.iconFolder = normalizeFolder(settings.iconFolder);
     this.settings = settings;
   }
   async saveSettings() {
@@ -366,13 +403,48 @@ export default class ShortcodeIconsPlugin extends Plugin {
     const newId = customId(file.basename);
     if (!oldId || !newId || oldId === newId) return;
     const needle = `:${oldId}:`, repl = `:${newId}:`;
+    const replaceInNote = (content) => {
+      let inFrontmatter = false;
+      let fence = null;
+      let count = 0;
+      const lines = content.split("\n");
+      const out = lines.map((line, i) => {
+        if (i === 0 && line.trim() === "---") { inFrontmatter = true; return line; }
+        if (inFrontmatter) {
+          if (line.trim() === "---") inFrontmatter = false;
+          return line;
+        }
+        const fm = line.match(/^(\s*)(`{3,}|~{3,})/);
+        if (fm) {
+          if (!fence) fence = fm[2][0];
+          else if (fm[2][0] === fence) fence = null;
+          return line;
+        }
+        if (fence || !line.includes(needle)) return line;
+        const urls = urlRanges(line);
+        // Track inline code spans (`...`) on the line.
+        const codes = [...line.matchAll(/(`+)(?:(?!\1).)+\1/g)].map((cm) => [cm.index, cm.index + cm[0].length]);
+        let res = "", last = 0;
+        for (const m of shortcodes(line)) {
+          if (m[1] !== oldId) continue;
+          if (inRanges(m.index, urls) || inRanges(m.index, codes)) continue;
+          res += line.slice(last, m.index) + repl;
+          last = m.index + m[0].length;
+          count++;
+        }
+        return count ? res + line.slice(last) : line;
+      });
+      return { text: out.join("\n"), count };
+    };
     let files = 0, uses = 0;
     for (const md of this.app.vault.getMarkdownFiles()) {
       const data = await this.app.vault.cachedRead(md);
       if (!data.includes(needle)) continue;
-      uses += data.split(needle).length - 1;
+      const preview = replaceInNote(data);
+      if (!preview.count) continue;
+      uses += preview.count;
       files++;
-      await this.app.vault.process(md, (d) => d.split(needle).join(repl));
+      await this.app.vault.process(md, (d) => replaceInNote(d).text);
     }
     if (uses) new Notice(`Shortcode Icons: ${needle} → ${repl} in ${files} note${files === 1 ? "" : "s"} (${uses} use${uses === 1 ? "" : "s"})`);
   }
@@ -400,20 +472,24 @@ export default class ShortcodeIconsPlugin extends Plugin {
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
     for (const node of nodes) {
-      if (node.parentElement?.closest("code, pre")) continue;
+      if (node.parentElement?.closest("code, pre, a.external-link")) continue;
       const text = node.textContent;
       const matches = [...shortcodes(text)];
       if (!matches.length) continue;
+      const urls = urlRanges(text);
       const frag = createFragment();
       const insideLink = !!node.parentElement?.closest("a"); // e.g. [[Note|:icon:]] display text
-      let last = 0;
+      let last = 0, replaced = 0;
       for (const m of matches) {
+        if (inRanges(m.index, urls)) continue;
         const r = resolve(m[1]);
         if (!r) continue;
         frag.append(text.slice(last, m.index));
         frag.append(buildTokenEl(this.app, r, m[1], insideLink));
         last = m.index + m[0].length;
+        replaced++;
       }
+      if (!replaced) continue;
       frag.append(text.slice(last));
       node.replaceWith(frag);
     }
@@ -469,12 +545,17 @@ class InlineIconsSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
+    let folderTimer = null;
     new Setting(containerEl)
       .setName("Custom icon folder")
       .setDesc("Vault folder holding your icon files (.svg, .png, .jpg, .ico), in subfolders if you like. The filename is the shortcode: icons/brands/vespa.svg → :vespa:")
-      .addText((t) => t.setPlaceholder("Default: icons").setValue(settings.iconFolder).onChange(async (v) => {
-        settings.iconFolder = v.trim() || "icons";
-        await this.plugin.saveSettings();
+      .addText((t) => t.setPlaceholder("Default: icons").setValue(settings.iconFolder).onChange((v) => {
+        settings.iconFolder = normalizeFolder(v);
+        if (folderTimer) window.clearTimeout(folderTimer);
+        folderTimer = window.setTimeout(async () => {
+          await this.plugin.saveSettings();
+          this.display();
+        }, 300);
       }));
 
     new Setting(containerEl)
